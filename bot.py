@@ -172,7 +172,9 @@ def gemini_analyze_youtube(url: str, prompt: str) -> str:
     resp = client.models.generate_content(
         model=GEMINI_MODEL,
         contents=[part, prompt],
-        config=types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT),
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT, temperature=0.4
+        ),
     )
     text = (resp.text or "").strip()
     return text or "Bağışla, videodan məzmun çıxara bilmədim."
@@ -218,7 +220,9 @@ def build_package_prompt(extra_instruction: str = "") -> str:
         "ALTERNATIV: <alternativ başlıq 1> | <alternativ başlıq 2>\n"
         "ACIQLAMA: <YouTube açıqlaması: 3-6 cümlə təsvir, sonda hashtaglar>\n"
         "TEQLER: <vergüllə ayrılmış 10-15 teq, kiçik hərflərlə, boşluksuz>\n"
-        "QAPAQ: <qapaq (thumbnail) konsepti 1-2 cümlə: hansı kadr, hansı mətn, hansı rənglər>"
+        "QAPAQ: <qapaq (thumbnail) konsepti 1-2 cümlə: hansı kadr, hansı mətn, hansı rənglər>\n"
+        "Vacib: cavabın İLK sətri mütləq 'ANALIZ:' ilə başlamalıdır; "
+        "ondan əvvəl heç nə yazma, formatdan kənara çıxma."
     )
     if extra_instruction:
         prompt += f"\nİstifadəçinin əlavə istəyi: {extra_instruction}"
@@ -264,6 +268,10 @@ def format_package(pkg: dict) -> str:
     if pkg.get("alternativler"):
         alts = " | ".join(pkg["alternativler"])
         lines += [f"✏️ Alternativlər: {alts}"]
+    lint = pkg.get("lint")
+    if lint:
+        lines += [f"🔎 Başlıq yoxlaması (title.py): {lint['score']}/100"
+                  + (f" — {len(lint['issues'])} xəbərdarlıq" if lint['issues'] else " — xəbərdarlıq yoxdur")]
     lines.append("")
     if pkg.get("aciqlama"):
         lines += [f"📝 **Açıqlama:**\n{pkg['aciqlama']}", ""]
@@ -407,6 +415,7 @@ async def _start_package_flow(msg, chat_id: int, video_path: str, mime_type: str
             pkg["basliq"] = caption or "Yeni video"
         if not pkg["aciqlama"]:
             pkg["aciqlama"] = pkg["analiz"]
+        pkg["lint"] = lint_title(pkg["basliq"])
     except Exception as exc:
         log.exception("Paket hazırlama xətası")
         if os.path.exists(video_path):
@@ -483,34 +492,10 @@ async def _start_package_flow(msg, chat_id: int, video_path: str, mime_type: str
     )
 
 
-async def on_yt_callback(update, context):
-    query = update.callback_query
-    await query.answer()
-    chat_id = update.effective_chat.id
-
-    if query.data == "yt_cancel":
-        _clear_pending(chat_id)
-        try:
-            await query.edit_message_text("❌ Yükləmə ləğv edildi. Fayl silindi.")
-        except Exception:
-            pass
-        return
-
+async def _run_upload(chat_id: int, target) -> None:
+    """Gözləyən paketi YouTube-a yükləyir; target mesajı (edit_text) yenilənir."""
     meta = _pending_uploads.get(chat_id)
     if not meta:
-        await query.answer(
-            "Paket tapılmadı — vaxtı keçib olar. Videonu yenidən göndər.",
-            show_alert=True,
-        )
-        return
-
-    if not youtube_configured():
-        await query.edit_message_text(
-            "⚠️ YouTube hələ qurulmayıb. Lazımdır: YT_CLIENT_ID, YT_CLIENT_SECRET, "
-            "YT_REFRESH_TOKEN (Render → Environment). Addım-addım təlimat README-dədir "
-            "('YouTube avtomatik yükləmə' bölməsi). Paket yadda saxlanıldı — "
-            "açarları əlavə edib düyməni yenidən bas."
-        )
         return
 
     buttons = InlineKeyboardMarkup(
@@ -519,8 +504,21 @@ async def on_yt_callback(update, context):
             InlineKeyboardButton("❌ Ləğv et", callback_data="yt_cancel"),
         ]]
     )
+
+    if not youtube_configured():
+        try:
+            await target.edit_text(
+                "⚠️ YouTube hələ qurulmayıb. Lazımdır: YT_CLIENT_ID, YT_CLIENT_SECRET, "
+                "YT_REFRESH_TOKEN (Render → Environment). Addım-addım təlimat README-dədir "
+                "('YouTube avtomatik yükləmə' bölməsi). Paket yadda saxlanıldı — "
+                "açarları əlavə edib yenidən cəhd et."
+            )
+        except Exception:
+            pass
+        return
+
     try:
-        await query.edit_message_text("⏳ YouTube-a yükləyirəm... (0%)")
+        await target.edit_text("⏳ YouTube-a yükləyirəm... (0%)")
     except Exception:
         pass
 
@@ -543,7 +541,7 @@ async def on_yt_callback(update, context):
         if p != last and (p - last >= 5 or p >= 100):
             last = p
             try:
-                await query.edit_message_text(f"⏳ YouTube-a yükləyirəm... ({p}%)")
+                await target.edit_text(f"⏳ YouTube-a yükləyirəm... ({p}%)")
             except Exception:
                 pass
 
@@ -555,7 +553,7 @@ async def on_yt_callback(update, context):
         if "quota" in str(exc).lower():
             extra = "\n(Qeyd: gündəlik YouTube limiti dolub ola bilər — təqribən 6 video/gün.)"
         try:
-            await query.edit_message_text(
+            await target.edit_text(
                 f"Bağışla, yükləmə alınmadı: {exc}{_error_hint(exc)}{extra}",
                 reply_markup=buttons,
             )
@@ -566,7 +564,7 @@ async def on_yt_callback(update, context):
     title = meta.get("title", "")
     _clear_pending(chat_id)
     try:
-        await query.edit_message_text(
+        await target.edit_text(
             f"✅ Yükləndi! (Public)\nBaşlıq: {title}\n🔗 https://youtu.be/{video_id}"
         )
     except Exception:
@@ -579,24 +577,546 @@ async def on_yt_callback(update, context):
         save_histories()
 
 
+async def on_yt_callback(update, context):
+    query = update.callback_query
+    await query.answer()
+    chat_id = update.effective_chat.id
+
+    if query.data == "yt_cancel":
+        _clear_pending(chat_id)
+        try:
+            await query.edit_message_text("❌ Yükləmə ləğv edildi. Fayl silindi.")
+        except Exception:
+            pass
+        return
+
+    if chat_id not in _pending_uploads:
+        await query.answer(
+            "Paket tapılmadı — vaxtı keçib olar. Videonu yenidən göndər.",
+            show_alert=True,
+        )
+        return
+
+    await _run_upload(chat_id, query.message)
+
+
+async def cmd_upload(update, context):
+    chat_id = update.effective_chat.id
+    if chat_id not in _pending_uploads:
+        await update.effective_message.reply_text(
+            "Əvvəlcə mənə video göndər (və ya Drive linki) — paket hazır "
+            "olanda /upload ilə yükləyəcəyəm."
+        )
+        return
+    notice = await update.effective_message.reply_text("⏳ Yükləyirəm... (0%)")
+    await _run_upload(chat_id, notice)
+
+
+# ---------------------------------------------------------------------------
+# YouTube kanal analitikası — Jakeschincariol/youtube-agent-skill adaptasiyası
+# (11 skill-in 6 python alətindən port edilmiş yoxlamalar + Analytics API)
+# ---------------------------------------------------------------------------
+import statistics as _statistics
+
+# hooks.json-dan 21 hook formulası (name, match-regexləri)
+HOOK_FORMULAS = [
+    ('The Statistic', ['\\b\\d+(\\.\\d+)?\\s?%', '\\b\\d+ (out of|in) \\d+\\b', '\\b\\d{2,}(,\\d{3})+\\b']),
+    ("Someone Else's Result", ['\\bthis (channel|guy|creator|account)\\b', '\\bwent from .* to\\b', '\\bin (a|one|two|three|\\d+) (week|month|year)s?\\b']),
+    ('The Mistake', ["\\byou('re| are) (probably |still )?(doing|making)\\b", '\\bthe (mistake|reason) (everyone|most people|nobody)\\b', '\\bstop (doing )?\\b']),
+    ('Contrarian Flip', ['\\beveryone (says|thinks|tells you)\\b', '\\bis (actually )?wrong\\b', '\\bnobody (tells|talks about)\\b']),
+    ('The Reveal', ["\\bI('m| am) going to show you\\b", "\\bhere('s| is) (the|exactly)\\b", '\\bon screen\\b']),
+    ('The Superlative', ['\\bthe (best|worst|fastest|easiest|only)\\b', '\\bnumber one\\b']),
+    ('The Clock', ['\\bin (the next )?\\d+ (seconds|minutes|hours)\\b', '\\bby the end of this video\\b', '\\bunder \\d+\\b']),
+    ('I Tried It', ['\\bI (tried|spent|tested|let|gave)\\b', '\\bfor \\d+ (days|weeks|months)\\b', "\\bso you don'?t have to\\b"]),
+    ('The Question', ['^(why|how|what|when|should|can|do|does|is)\\b', '\\?\\s*$']),
+    ('Before and After', ['\\bbefore\\b.*\\bafter\\b', '\\bthis was\\b.*\\bthis is\\b', '\\bused to\\b']),
+    ('The Teardown', ['\\b(broke|break|breaking) (it )?down\\b', '\\bteardown\\b', '\\banalys(ed|ed|is|e)\\b', '\\bI pulled\\b']),
+    ('The Stack', ['\\b\\w+ (plus|\\+) \\w+\\b', '\\bcombine\\b', '\\btogether\\b']),
+    ('The Warning', ['\\bdo not\\b', "\\bdon'?t (upload|post|publish|start)\\b", '\\bbefore you\\b', '\\bstop\\b']),
+    ('The List', ['^\\d+ \\w+', '\\b(here are|these are) \\d+\\b']),
+    ('The Receipt', ['\\bthis is (the|my)\\b', '\\bscreenshot\\b', '\\bproof\\b', '\\breceipts?\\b']),
+    ('The Insider', ['\\b(nobody|almost nobody|most people) (knows?|opens?|uses?)\\b', '\\bhidden\\b', '\\bburied\\b']),
+    ('The Impossible Claim', ['\\bwithout\\b', '\\bnever\\b', '\\bin one\\b', '\\bzero\\b']),
+    ('The Comparison', ['\\bvs\\.?\\b', '\\bversus\\b', '\\bwhich (one )?(is|wins)\\b', '\\bsame .* (three|two) ways\\b']),
+    ('The Origin', ['\\bevery (video|post) .* starts\\b', '\\bit all (starts|started)\\b', '\\bthe (real )?reason\\b']),
+    ('The Deadline', ['\\b(this|next) (week|month|year)\\b', '\\bis changing\\b', '\\bno longer\\b', '\\bas of\\b']),
+    ('The Direct Address', ['^if you\\b', '\\bfor (anyone|everyone|people) who\\b', '\\byou specifically\\b']),
+]
+# Azərbaycan dilində əlavə hook nümunələri (adaptasiya)
+HOOK_FORMULAS_AZ = [
+    ("Statistika (AZ)", ['\\b\\d+\\s?%', '\\b\\d+\\s(dəfə|qat|min|mln)\\b', '\\b\\d+\\s(gün|ay|il)\\\\b']),
+    ("Sual (AZ)", ['^(niyə|necə|nə|hansı|kim|harda)\\b', '\\?\\s*$']),
+    ("Xəbərdarlıq (AZ)", ['\\b(etmə|etməyin|dayan|saxla)\\b', '\\bəvvəlcə\\b.*\\bsonra\\b']),
+    ("Siyahı (AZ)", ['^\\d+\\s\\w+', '\\b(bu|budur)\\s\\d+\\b']),
+    ("Əvvəl və Sonra (AZ)", ['\\bəvvəl\\b.*\\bsonra\\b', '\\bəvvəlki\\b.*\\bindi\\b']),
+    ("Müqayisə (AZ)", ['\\bvs\\.?\\b', '\\bversus\\b', '\\bhansı\\b.*\\budur\\b']),
+    ("Saat (AZ)", ['\\b\\d+\\s(dəqiqə|saniyə|saat)\\b', '\\bsonuna qədər\\b']),
+    ("Birbaşa müraciət (AZ)", ['^əgər sən\\b', '^sənə\\b', '\\bsən xüsusi\\b']),
+]
+
+_HOOK_FILLER = {"basically", "actually", "literally", "just", "really", "very", "so", "kind", "sort",
+                "like", "guys", "hey", "welcome", "today", "video", "subscribe", "channel",
+                "əslində", "sadəcə", "həqiqətən", "çox", "belə", "baxın", "dostlar", "bugün", "abunə"}
+_HOOK_VAGUE = {"amazing", "incredible", "insane", "crazy", "huge", "massive", "game", "changer",
+               "secret", "powerful", "ultimate", "best", "revolutionary", "mind", "blowing",
+               "unbelievable", "möhtəşəm", "inanılmaz", "dəlisov", "əsrarəngiz", "inqilabi",
+               "mükəmməl", "ağlasığmaz"}
+_HOOK_CONCRETE = re.compile(
+    r"\b(\d[\d,.]*\s?(%|k|m|x|s|m|h)?|\$\d|\d+\s?(second|minute|hour|day|week|month|year|saniyə|dəqiqə|saat|gün|həftə|ay|il|dəfə|qat)s?)\b", re.I)
+_HOOK_YOU = re.compile(r"\b(you|your|you're|youre|yourself|sən|sənin|sənə|səni|siz|sizin)\b", re.I)
+_HOOK_STAKE = re.compile(
+    r"\b(lose|lost|wasting|waste|quit|fail|broke|cost|risk|before|stop|never|die|dying|dead|"
+    r"itir|itirmək|təhlükə|dayan|heç vaxt)\b", re.I)
+_HOOK_CURIOSITY = re.compile(
+    r"\b(why|how|what|which|until|before|but|nobody|almost|except|reason|actually|"
+    r"niyə|necə|hansı|amma|heç kim|əsl səbəb)\b", re.I)
+
+HOOK_FIX = {
+    "SPECIFICITY": "bir sifəti rəqəm, ad və ya tarixlə əvəz et",
+    "ADDRESS": "ilk altı sözün içində 'sən' de",
+    "STAKES": "bu vəziyyətdə tamaşaçının nə itirəcəyini de",
+    "CURIOSITY": "özünü cavablandıran hissəni kəs",
+    "BREVITY": "9–24 söz. Ucadan oxu, nəfəsin bitdiyi yerdə dayan",
+}
+
+
+def _hook_words(t):
+    return re.findall(r"[\w'%$.]+", t.lower())
+
+
+def classify_hook(t):
+    """Hook-u 21 formuladan birinə (və ya AZ əlavəsinə) aid edir."""
+    best, hits = None, 0
+    for name, pats in HOOK_FORMULAS + HOOK_FORMULAS_AZ:
+        n = sum(1 for p in pats if re.search(p, t, re.I))
+        if n > hits:
+            best, hits = name, n
+    return (best or "Unclassified"), hits
+
+
+def score_hook(t):
+    """hookscore.py portu (+ AZ adaptasiya): 5 xüsusiyyət, 0-100."""
+    w = _hook_words(t)
+    if not w:
+        return {"parts": {}, "verdict": 0, "band": "WEAK", "formula": "Unclassified", "hits": 0}
+    nums = len(_HOOK_CONCRETE.findall(t))
+    vague = sum(1 for x in w if x in _HOOK_VAGUE)
+    filler = sum(1 for x in w if x in _HOOK_FILLER)
+    specificity = max(0, min(100, 34 + nums * 22 - vague * 16 - filler * 5
+                             + min(18, 6 * sum(1 for x in t.split()[1:] if x[:1].isupper()))))
+    address_n = len(_HOOK_YOU.findall(t))
+    address = max(0, min(100, 26 + address_n * 20 + (30 if _HOOK_YOU.search(" ".join(t.split()[:6])) else 0)))
+    stakes = max(0, min(100, 22 + len(_HOOK_STAKE.findall(t)) * 26 + (14 if _HOOK_CONCRETE.search(t) else 0)))
+    curiosity = max(0, min(100, 24 + len(_HOOK_CURIOSITY.findall(t)) * 17
+                           + (18 if t.strip().endswith("?") else 0)
+                           - (18 if re.search(r"\b(because|so that|which means|çünki)\b", t, re.I) else 0)))
+    n = len(w)
+    if 9 <= n <= 24:
+        brevity = 100
+    elif n < 9:
+        brevity = max(30, 100 - (9 - n) * 11)
+    else:
+        brevity = max(10, 100 - (n - 24) * 7)
+    parts = {"SPECIFICITY": specificity, "ADDRESS": address, "STAKES": stakes,
+             "CURIOSITY": curiosity, "BREVITY": brevity}
+    vals = list(parts.values())
+    verdict = round(0.6 * (sum(vals) / len(vals)) + 0.4 * min(vals))
+    band = "STRONG" if verdict >= 72 else "WORKABLE" if verdict >= 55 else "WEAK"
+    name, hits = classify_hook(t)
+    return {"parts": parts, "verdict": verdict, "band": band, "formula": name, "hits": hits}
+
+
+_TITLE_VAGUE = {"amazing", "incredible", "insane", "crazy", "huge", "massive", "ultimate", "best",
+                "powerful", "secret", "revolutionary", "mindblowing", "epic", "perfect",
+                "complete", "everything", "möhtəşəm", "inanılmaz", "əsrarəngiz", "inqilabi",
+                "mükəmməl", "ən yaxşı"}
+_TITLE_STOP = {"the", "a", "an", "of", "for", "to", "in", "on", "and", "or", "is", "are", "with",
+               "your", "you", "my", "i", "this", "that", "it", "how", "what", "why",
+               "və", "bir", "bu", "o", "ilə", "üçün", "necə", "nə", "niyə", "sən"}
+
+
+def lint_title(title, thumb=None):
+    """title.py portu: başlıq + qapaq cütlüyünü yoxlayır."""
+    t = (title or "").strip()
+    n = len(t)
+    issues, good = [], []
+    if n > 100:
+        issues.append(("length", f"{n} simvol — YouTube limiti 100"))
+    elif n > 60:
+        issues.append(("length", f"{n} simvol — masaüstündə ~60-da kəsilir"))
+    else:
+        good.append(f"{n} simvol, masaüstü limitindədir")
+    if n > 40:
+        head = t[:40].rsplit(" ", 1)[0]
+        issues.append(("mobile", f"mobil lent təxminən \"{head}...\" göstərər — mövzu sağ qalırmı?"))
+    caps = [w for w in t.split() if len(w) > 2 and w.isupper()]
+    if len(caps) > 2:
+        issues.append(("shouting", f"{len(caps)} böyük hərfli söz — ikisi tavandır, çoxu spam görünür"))
+    elif caps:
+        good.append(f"{len(caps)} böyük hərfli vurğu sözü")
+    vague = [w for w in _hook_words(t) if w in _TITLE_VAGUE]
+    if vague:
+        issues.append(("vague", f"{', '.join(sorted(set(vague)))} — rəqəm, ad və ya tarixlə əvəz et"))
+    nums = re.findall(r"\d[\d,.]*%?", t)
+    if nums:
+        good.append(f"konkret rəqəm var ({', '.join(nums[:3])})")
+    else:
+        issues.append(("no-number", "rəqəm, tarix və ya ad yoxdur — ən etibarlı tək düzəliş budur"))
+    if t.endswith("?"):
+        good.append("başlıq açıq sualdır")
+    if not [w for w in _hook_words(t)[:3] if w not in _TITLE_STOP]:
+        issues.append(("front-load", "ilk üç söz boşdur — mövzunu əvvələ çək"))
+    if thumb:
+        tw = set(_hook_words(t)) - _TITLE_STOP
+        hw = set(_hook_words(thumb)) - _TITLE_STOP
+        shared = tw & hw
+        if shared:
+            issues.append(("duplicate", f"qapaq başlığı təkrarlayır: {', '.join(sorted(shared))} — qapaq başlığın demədiyini deməlidir"))
+        else:
+            good.append("qapaq və başlıq fərqli sözlər daşıyır")
+        if len(_hook_words(thumb)) > 4:
+            issues.append(("thumb-length", "qapaqda 4-dən çox söz — lent ölçüsündə tavan 3-dür"))
+    score = max(0, min(100, 100 - 14 * len(issues) + 4 * len(good)))
+    return {"title": t, "chars": n, "score": score, "issues": issues, "good": good}
+
+
+def analyze_outliers(videos, min_multiple=1.5):
+    """swipe.py portu: hər videonu öz kanalının medianı ilə müqayisə edir."""
+    by = {}
+    for v in videos:
+        by.setdefault(v.get("channel", "?"), []).append(v)
+    out, thin = [], []
+    for ch, vids in by.items():
+        views = [float(v.get("views", 0) or 0) for v in vids]
+        med = _statistics.median(views) if views else 0
+        if len(vids) < 4:
+            thin.append((ch, len(vids)))
+            continue
+        for v in vids:
+            m = (float(v.get("views", 0) or 0) / med) if med else 0
+            if m >= min_multiple:
+                formula, _hits = classify_hook(v.get("title", ""))
+                out.append({"channel": ch, "title": v.get("title", ""),
+                            "views": int(float(v.get("views", 0) or 0)),
+                            "median": int(med), "multiple": round(m, 2),
+                            "formula": formula, "url": v.get("url", "")})
+    out.sort(key=lambda r: -r["multiple"])
+    counts = {}
+    for r in out:
+        counts[r["formula"]] = counts.get(r["formula"], 0) + 1
+    return {"outliers": out, "thin": thin, "formula_counts": counts}
+
+
+_WEEKDAYS_AZ = {1: "Bazar", 2: "Bazar ertəsi", 3: "Çərşənbə axşamı", 4: "Çərşənbə",
+                5: "Cümə axşamı", 6: "Cümə", 7: "Şənbə"}
+
+
+def rank_best_times(rows, top=5):
+    """Analytics (dayOfWeek, hour, views, minutes) sətirlərindən ən yaxşı vaxtlar."""
+    agg = {}
+    weekday_totals = {}
+    for dow, hour, views, _mins in rows:
+        dow, hour, views = int(dow), int(hour), float(views)
+        agg[(dow, hour)] = agg.get((dow, hour), 0) + views
+        weekday_totals[dow] = weekday_totals.get(dow, 0) + views
+    slots = sorted(agg.items(), key=lambda kv: -kv[1])[:top]
+    return {
+        "slots": [(_WEEKDAYS_AZ.get(d, str(d)), h, int(v)) for (d, h), v in slots],
+        "weekday_totals": sorted(
+            ((_WEEKDAYS_AZ.get(d, str(d)), int(v)) for d, v in weekday_totals.items()),
+            key=lambda kv: -kv[1]),
+    }
+
+
+def _date_range(days):
+    import datetime
+
+    end = datetime.date.today()
+    start = end - datetime.timedelta(days=days - 1)
+    return start.isoformat(), end.isoformat()
+
+
+def _analytics_service():
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.discovery import build
+
+    creds = Credentials(
+        token=None,
+        refresh_token=YT_REFRESH_TOKEN,
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=YT_CLIENT_ID,
+        client_secret=YT_CLIENT_SECRET,
+    )
+    return build("youtubeAnalytics", "v2", credentials=creds, cache_discovery=False)
+
+
+def fetch_channel_overview(days=28):
+    """Analytics + Data API-dən kanalın son N gün statistikası (sinxron)."""
+    yt = _youtube_service()
+    ch = yt.channels().list(part="statistics,snippet", mine=True).execute()
+    items = ch.get("items", [])
+    if not items:
+        raise RuntimeError("Kanal tapılmadı.")
+    stats = items[0].get("statistics", {})
+    snippet = items[0].get("snippet", {})
+    start, end = _date_range(days)
+    an = _analytics_service()
+    rep = an.reports().query(
+        ids="channel==MINE", startDate=start, endDate=end,
+        metrics="views,estimatedMinutesWatched,averageViewDuration,"
+                "subscribersGained,subscribersLost").execute()
+    rows = rep.get("rows") or [[0, 0, 0, 0, 0]]
+    vals = rows[0]
+    top_titles = {}
+    try:
+        top = an.reports().query(
+            ids="channel==MINE", startDate=start, endDate=end,
+            dimensions="video", metrics="views", sort="-views", maxResults=5).execute()
+        top_ids = [r[0] for r in (top.get("rows") or [])]
+        if top_ids:
+            vids = yt.videos().list(part="snippet", id=",".join(top_ids)).execute()
+            top_titles = {v["id"]: v["snippet"].get("title", "")
+                          for v in vids.get("items", [])}
+            top_titles = {vid: top_titles.get(vid, vid) for vid in top_ids}
+    except Exception:
+        top_titles = {}
+    return {
+        "channel": snippet.get("title", ""),
+        "subscribers": int(stats.get("subscriberCount", 0)),
+        "total_views": int(stats.get("viewCount", 0)),
+        "video_count": int(stats.get("videoCount", 0)),
+        "period_days": days,
+        "views": int(vals[0]), "watch_hours": round(float(vals[1]) / 3600, 1),
+        "avg_view_seconds": int(float(vals[2])),
+        "subs_gained": int(vals[3]), "subs_lost": int(vals[4]),
+        "top_videos": top_titles,
+    }
+
+
+def fetch_best_times(days=90):
+    """Son N gündə gün/saat üzrə baxışlar (sinxron)."""
+    start, end = _date_range(days)
+    an = _analytics_service()
+    rep = an.reports().query(
+        ids="channel==MINE", startDate=start, endDate=end,
+        dimensions="dayOfWeek,hour", metrics="views,estimatedMinutesWatched",
+        sort="-views", maxResults=500).execute()
+    rows = rep.get("rows") or []
+    if not rows:
+        raise RuntimeError("Bu dövrdə kifayət qədər statistika yoxdur (kanal yenidirsə normaldır).")
+    return rank_best_times(rows)
+
+
+def fetch_own_videos(limit=50):
+    """Öz kanalının son videoları (title/views/url) — outlier analizi üçün."""
+    yt = _youtube_service()
+    ch = yt.channels().list(part="contentDetails,snippet", mine=True).execute()
+    items = ch.get("items", [])
+    if not items:
+        return [], ""
+    channel_title = items[0].get("snippet", {}).get("title", "Mənim kanalım")
+    uploads = items[0]["contentDetails"]["relatedPlaylists"]["uploads"]
+    pl = yt.playlistItems().list(
+        part="contentDetails", playlistId=uploads, maxResults=min(limit, 50)).execute()
+    ids = [it["contentDetails"]["videoId"] for it in pl.get("items", [])]
+    if not ids:
+        return [], channel_title
+    vids = yt.videos().list(part="snippet,statistics", id=",".join(ids)).execute()
+    out = []
+    for v in vids.get("items", []):
+        out.append({
+            "channel": channel_title,
+            "title": v["snippet"].get("title", ""),
+            "views": int(v.get("statistics", {}).get("viewCount", 0)),
+            "url": f"https://youtu.be/{v['id']}",
+        })
+    return out, channel_title
+
+
+def fetch_search_terms(days=28):
+    """Son N gündə axtarış sorğuları (sinxron)."""
+    start, end = _date_range(days)
+    an = _analytics_service()
+    rep = an.reports().query(
+        ids="channel==MINE", startDate=start, endDate=end,
+        dimensions="searchTerm", metrics="views", sort="-views", maxResults=10).execute()
+    return [(r[0], int(r[1])) for r in (rep.get("rows") or [])]
+
+
+def _fmt_num(n):
+    return f"{int(n):,}".replace(",", " ")
+
+
+def _scope_hint(exc) -> str:
+    s = str(exc).lower()
+    if "insufficient" in s or "403" in s or "scope" in s or "401" in s:
+        return ("\n\nℹ️ Bu əmr üçün tokenə əlavə scope-lar lazımdır: "
+                "youtube.upload + youtube.readonly + yt-analytics.readonly. "
+                "Playground-da tokeni yeniləyib Render-də YT_REFRESH_TOKEN-i dəyiş.")
+    return ""
+
+
+async def _analytics_notice(msg, text):
+    try:
+        await msg.reply_text(text)
+    except Exception:
+        pass
+
+
+async def cmd_channel(update, context):
+    msg = update.effective_message
+    if not youtube_configured():
+        await msg.reply_text("⚠️ YouTube açarları Render-də yoxdur (YT_CLIENT_ID/SECRET/REFRESH_TOKEN).")
+        return
+    notice = await msg.reply_text("📊 Kanal statistikasını götürürəm...")
+    try:
+        ov = await asyncio.to_thread(fetch_channel_overview, 28)
+    except Exception as exc:
+        log.exception("Kanal statistikası xətası")
+        await notice.edit_text(f"Bağışla, statistika alınmadı: {exc}{_scope_hint(exc)}")
+        return
+    lines = [
+        f"📊 **{ov['channel']}** — son {ov['period_days']} gün",
+        f"👥 Abunəçi: {_fmt_num(ov['subscribers'])} | Ümumi baxış: {_fmt_num(ov['total_views'])} | Video: {_fmt_num(ov['video_count'])}",
+        f"👀 Baxış: {_fmt_num(ov['views'])} | İzləmə saatı: {ov['watch_hours']} | Ort. izləmə: {ov['avg_view_seconds']} san",
+        f"📈 Yeni abunə: +{_fmt_num(ov['subs_gained'])} / −{_fmt_num(ov['subs_lost'])}",
+    ]
+    if ov.get("top_videos"):
+        lines.append("\n🏆 Son dövrün top videoları:")
+        for vid, title in list(ov["top_videos"].items())[:5]:
+            lines.append(f"• {title} — https://youtu.be/{vid}")
+    await notice.edit_text("\n".join(lines))
+
+
+async def cmd_besttime(update, context):
+    msg = update.effective_message
+    if not youtube_configured():
+        await msg.reply_text("⚠️ YouTube açarları Render-də yoxdur (YT_CLIENT_ID/SECRET/REFRESH_TOKEN).")
+        return
+    notice = await msg.reply_text("🕒 Son 90 günün ən yaxşı paylaşım vaxtlarını hesablayıram...")
+    try:
+        res = await asyncio.to_thread(fetch_best_times, 90)
+    except Exception as exc:
+        log.exception("Best time xətası")
+        await notice.edit_text(f"Bağışla, vaxt analizi alınmadı: {exc}{_scope_hint(exc)}")
+        return
+    lines = ["🕒 **Ən yaxşı paylaşım vaxtları** (son 90 gün, baxışa görə):"]
+    for day, hour, views in res["slots"]:
+        lines.append(f"• {day}, {hour:02d}:00 — {_fmt_num(views)} baxış")
+    if res["weekday_totals"]:
+        lines.append("\n📅 Həftə günləri üzrə ümumi:")
+        lines.append(" • ".join(f"{d}: {_fmt_num(v)}" for d, v in res["weekday_totals"]))
+    lines.append("\nℹ️ Saatlar YouTube Analytics-in göstərdiyi vaxt qurşağıdır; "
+                 "YouTube Studio-dakı cədvəllə müqayisə et.")
+    await notice.edit_text("\n".join(lines))
+
+
+async def cmd_topics(update, context):
+    msg = update.effective_message
+    if not youtube_configured():
+        await msg.reply_text("⚠️ YouTube açarları Render-də yoxdur (YT_CLIENT_ID/SECRET/REFRESH_TOKEN).")
+        return
+    notice = await msg.reply_text("💡 Kanalının güclü tərəflərini tapıb mövzu təklifləri hazırlayıram...")
+    try:
+        videos, channel_title = await asyncio.to_thread(fetch_own_videos, 50)
+        analysis = analyze_outliers(videos)
+        try:
+            terms = await asyncio.to_thread(fetch_search_terms, 28)
+        except Exception:
+            terms = []
+    except Exception as exc:
+        log.exception("Topics xətası")
+        await notice.edit_text(f"Bağışla, mövzu analizi alınmadı: {exc}{_scope_hint(exc)}")
+        return
+    out_lines = [f"💡 **{channel_title}** — mövzu təklifləri", ""]
+    if analysis["outliers"]:
+        out_lines.append("🚀 Kanalının medianını keçən videolar (swipe.py üsulu):")
+        for r in analysis["outliers"][:5]:
+            out_lines.append(f"• {r['multiple']}x — {r['title'][:60]} ({r['formula']})")
+        if analysis["formula_counts"]:
+            topf = ", ".join(f"{f} ×{n}" for f, n in
+                             sorted(analysis["formula_counts"].items(), key=lambda kv: -kv[1])[:3])
+            out_lines.append(f"🧬 İşləyən formulalar: {topf}")
+    else:
+        out_lines.append("ℹ️ Hələ medianı ən az 1.5x keçən video yoxdur — mövzular ümumi analitika ilə təklif olunur.")
+    if terms:
+        out_lines.append("\n🔎 Tamaşaçılar bunları axtarıb tapıb:")
+        out_lines.append(", ".join(f"{t} ({_fmt_num(v)})" for t, v in terms[:8]))
+    prompt = (
+        "Sən YouTube strategistisən. Kanal animasiya videoları çəkir. "
+        "Aşağıdakı faktlara əsaslanaraq Azərbaycan dilində 7 konkret video mövzusu "
+        "təklif et; hər biri üçün: başlıq variantı, hansı hook formulası, niyə işləyəcək "
+        "(faktlarda hansı siqnala görə). Uydurma rəqəm işlətmə.\n\n"
+        + "\n".join(out_lines)
+    )
+    try:
+        ideas = await asyncio.to_thread(
+            gemini_reply, [{"role": "user", "parts": [{"text": prompt}]}]
+        )
+    except Exception as exc:
+        await notice.edit_text("\n".join(out_lines) + f"\n\n🤖 Mövzu təklifləri alınmadı: {exc}")
+        return
+    await notice.edit_text(("\n".join(out_lines) + "\n\n🤖 **Təkliflər:**\n" + ideas)[:4000])
+
+
+async def cmd_hook(update, context):
+    msg = update.effective_message
+    text = " ".join(context.args or []).strip()
+    if not text:
+        await msg.reply_text("Yazım formatı: /hook <açılış cümlən>\nNümunə: /hook Sənə ilk videonu necə çəkdiyimi göstərəcəm")
+        return
+    r = score_hook(text)
+    lines = [f"🎣 \"{text}\"", f"📊 {r['verdict']}/100 — {r['band']}"]
+    for k, v in r["parts"].items():
+        lines.append(f"• {k}: {v}")
+    lines.append(f"🧬 Formula: {r['formula']}" + (f" ({r['hits']} uyğunluq)" if r["hits"] else " (formula tapılmadı — bu, hook deyil, xülasədir)"))
+    weakest = min(r["parts"], key=r["parts"].get) if r["parts"] else None
+    if weakest:
+        lines.append(f"⚠️ Ən zəif halqa: {weakest} — {HOOK_FIX.get(weakest, '')}")
+    lines.append("\nℹ️ Alət zəif hook-u tapmaq üçündür; yüksək bal baxışa zəmanət vermir.")
+    await msg.reply_text("\n".join(lines))
+
+
+async def cmd_titlelint(update, context):
+    msg = update.effective_message
+    raw = " ".join(context.args or []).strip()
+    if not raw:
+        await msg.reply_text("Yazım formatı: /title Başlığın | Qapaq mətnin\nNümunə: /title İlk neft quyusu necə qazıldı? | 1846")
+        return
+    parts = [p.strip() for p in raw.split("|", 1)]
+    r = lint_title(parts[0], parts[1] if len(parts) > 1 else None)
+    lines = [f"🔎 \"{r['title']}\"", f"📊 {r['score']}/100 ({r['chars']} simvol)"]
+    for k, m in r["issues"]:
+        lines.append(f"✖️ {k}: {m}")
+    for m in r["good"]:
+        lines.append(f"✔️ {m}")
+    await msg.reply_text("\n".join(lines))
+
+
 # ---------------------------------------------------------------------------
 # Google Drive linkindən fayl endirmə ("anyone with the link" faylları)
 # ---------------------------------------------------------------------------
 DRIVE_RE = re.compile(
-    r"drive\.google\.com/(?:file/d/|open\?id=|uc\?[^ \t]*?[?&]id=)"
-    r"([\w-]{10,})|drive\.usercontent\.google\.com/download\?id=([\w-]{10,})"
+    r"(?:https?://)?drive\.google\.com/(?:file/d/|open\?id=|uc\?[^ \t]*?[?&]id=)"
+    r"([\w-]{10,})|(?:https?://)?drive\.usercontent\.google\.com/download\?id=([\w-]{10,})"
 )
 
 
 def _find_drive_id(text: str):
-    """Mətndən ilk Google Drive fayl ID-sini tapır: (file_id, qalan mətn) və ya None."""
-    m = DRIVE_RE.search(text or "")
+    """Mətndən ilk Google Drive fayl ID-sini tapır: (file_id, qalan mətn) və ya None.
+
+    Qalan mətn hesab edilərkən linkin TAMAMİ (sondakı /view?usp=... daxil)
+    çıxarılır — yoxsa linkin quyruğu istifadəçi mətni kimi görünür.
+    """
+    text = text or ""
+    m = DRIVE_RE.search(text)
     if not m:
         return None
     file_id = m.group(1) or m.group(2)
-    rest = (text[: m.start()] + " " + text[m.end():]).strip()
-    # uc?export=download&id=... forması halda linkin davamını da təmizlə
-    rest = re.sub(r"drive\.google\.com/\S*", " ", rest).strip()
+    url_end = m.start()
+    while url_end < len(text) and not text[url_end].isspace():
+        url_end += 1
+    rest = " ".join((text[: m.start()] + " " + text[url_end:]).split())
     return file_id, rest
 
 
@@ -700,7 +1220,9 @@ def gemini_analyze_local_file(path: str, mime_type: str, prompt: str,
     resp = client.models.generate_content(
         model=GEMINI_MODEL,
         contents=[part, prompt],
-        config=types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT),
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT, temperature=0.4
+        ),
     )
     text = (resp.text or "").strip()
     return text or "Bağışla, fayldan məzmun çıxara bilmədim."
@@ -787,8 +1309,15 @@ HELP_TEXT = (
     "olmalıdır) — onu da endirib analiz edirəm.\n"
     "• Video göndərsən, dərin analizdən sonra YouTube paketi (başlıq, "
     "açıqlama, teqlər, qapaq) hazırlayıb soruşuram; '✅ Yüklə' bassan "
-    "YouTube-a (Public) gedir.\n"
+    "YouTube-a (Public) gedir. Düyməni tapmasan, 'yüklə' yaz, yaxud "
+    "/upload əmrini göndər.\n"
     "• /reset — yaddaşı sıfırla (yeni mövzu başlayanda faydalıdır).\n"
+    "/upload — hazır paketi YouTube-a yüklə\n"
+    "/channel — kanal statistikası (son 28 gün)\n"
+    "/besttime — ən yaxşı paylaşım vaxtları\n"
+    "/topics — kanalına uyğun video mövzuları təklifləri\n"
+    "/hook <açılış cümləsi> — hook-u 0–100 balla yoxla\n"
+    "/title <başlıq> | <qapaq mətni> — başlıq+qapaq yoxlaması\n"
     "/start — başlanğıc mesajı\n"
     "/help — bu mesaj"
 )
@@ -932,6 +1461,14 @@ async def on_message(update, context):
         except Exception:
             log.exception("Telegram-a göndərmə xətası")
             await msg.reply_text("Cavabı göndərə bilmədim, bir də yoxla.")
+        return
+
+    low = text.lower()
+    if chat_id in _pending_uploads and any(
+        w in low for w in ("yüklə", "yukle", "upload", "yayınla", "paylaş")
+    ):
+        notice = await msg.reply_text("⏳ Yükləyirəm... (0%)")
+        await _run_upload(chat_id, notice)
         return
 
     with _histories_lock:
@@ -1198,6 +1735,12 @@ def main() -> None:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("reset", cmd_reset))
+    app.add_handler(CommandHandler("upload", cmd_upload))
+    app.add_handler(CommandHandler("channel", cmd_channel))
+    app.add_handler(CommandHandler("besttime", cmd_besttime))
+    app.add_handler(CommandHandler("topics", cmd_topics))
+    app.add_handler(CommandHandler("hook", cmd_hook))
+    app.add_handler(CommandHandler("title", cmd_titlelint))
     app.add_handler(
         MessageHandler(
             filters.VIDEO
